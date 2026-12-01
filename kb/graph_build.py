@@ -38,7 +38,7 @@ RELATIONS = {
     "PART_OF": "X is a sub-feature or component of Y",
 }
 TRIPLE_FILE = config.OUT / "triples.jsonl"
-
+EXTRACTION_STATS = Counter()
 EXTRACT_SYSTEM = f"""You extract a knowledge graph from one page of the Graph Nexus JavaScript SDK docs.
 Allowed entity types: {", ".join(ENTITY_TYPES)}.
 Allowed relations (use ONLY these):
@@ -82,18 +82,293 @@ def deterministic_layer(g: nx.MultiDiGraph, pages: list[dict]) -> None:
     Edge attributes: relation, layer="deterministic", source=<page slug or "api">.
     Only add NEXT / LINKS_TO edges to pages that exist in `pages`.
     """
-    # Part 5 — TODO: nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF
-    raise NotImplementedError("TODO(Part 5): nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF")
+    page_slugs = {page["slug"] for page in pages}
+    added_memberships = set()
 
+    for page in pages:
+        slug = page["slug"]
+        page_id = f"page:{slug}"
+
+        title = page.get("title", slug)
+        section = page.get("section", "")
+
+        # Page node.
+        g.add_node(
+            page_id,
+            type="Page",
+            label=title,
+            title=title,
+            section=section
+        )
+
+        # Section node and IN_SECTION edge.
+        section_id = f"section:{section}"
+
+        g.add_node(
+            section_id,
+            type="Section",
+            label=section
+        )
+
+        g.add_edge(
+            page_id,
+            section_id,
+            relation="IN_SECTION",
+            layer="deterministic",
+            source=slug
+        )
+
+        # NEXT edge: only if the target page exists.
+        next_slug = page.get("next")
+
+        if next_slug and next_slug in page_slugs:
+            g.add_edge(
+                page_id,
+                f"page:{next_slug}",
+                relation="NEXT",
+                layer="deterministic",
+                source=slug
+            )
+
+        # LINKS_TO edges: ignore links to pages that do not exist.
+        for linked_slug in page.get("links", []):
+            if linked_slug in page_slugs:
+                g.add_edge(
+                    page_id,
+                    f"page:{linked_slug}",
+                    relation="LINKS_TO",
+                    layer="deterministic",
+                    source=slug
+                )
+
+        # Symbol nodes and MENTIONS edges.
+        for symbol in page.get("symbols", []):
+            if not isinstance(symbol, str) or not symbol.strip():
+                continue
+
+            symbol = symbol.strip()
+            symbol_id = f"sym:{symbol}"
+
+            g.add_node(
+                symbol_id,
+                type="Symbol",
+                label=symbol
+            )
+
+            g.add_edge(
+                page_id,
+                symbol_id,
+                relation="MENTIONS",
+                layer="deterministic",
+                source=slug
+            )
+
+            # Create Object and MEMBER_OF only for dotted symbols.
+            # Example: Chart.load -> Object Chart.
+            if "." in symbol:
+                object_name = symbol.split(".", 1)[0].strip()
+
+                if object_name:
+                    object_id = f"obj:{object_name}"
+
+                    g.add_node(
+                        object_id,
+                        type="Object",
+                        label=object_name
+                    )
+
+                    # One MEMBER_OF edge per symbol.
+                    if symbol_id not in added_memberships:
+                        g.add_edge(
+                            symbol_id,
+                            object_id,
+                            relation="MEMBER_OF",
+                            layer="deterministic",
+                            source="api"
+                        )
+                        added_memberships.add(symbol_id)
 
 # ------------------------------------------------------------------ (b) layer
 def extract_triples(page: dict) -> list[dict]:
     """Call the strong model with EXTRACT_SYSTEM on one page and return only VALID triples:
     relation in RELATIONS, non-empty head/tail, evidence_ok(...) True. Unknown types become
     "Feature". Add "source": page slug to every triple."""
-    # Part 5 — TODO: prompt, parse a JSON array, validate against the ontology + evidence
-    raise NotImplementedError("TODO(Part 5): prompt, parse a JSON array, validate against the ontology + evidence")
+    slug = page["slug"]
+    title = page.get("title", slug)
+    markdown = page.get("markdown", "")[:10000]
 
+    prompt = f"""Extract factual knowledge graph triples from this documentation page.
+
+Title: {title}
+Slug: {slug}
+
+Markdown:
+{markdown}
+
+Return a JSON array containing at most 12 triples.
+
+Each triple must have this structure:
+{{
+    "head": "entity name",
+    "head_type": "entity type",
+    "relation": "RELATION",
+    "tail": "entity name",
+    "tail_type": "entity type",
+    "evidence": "exact supporting quote from the Markdown"
+}}
+
+Allowed entity types:
+{", ".join(ENTITY_TYPES)}
+
+Allowed relations:
+{json.dumps(RELATIONS, indent=2)}
+
+Rules:
+- Only extract facts explicitly supported by the Markdown.
+- Use canonical API and library names where possible.
+- Evidence must be a direct quote from the supplied Markdown.
+- Keep evidence concise, preferably under 25 words.
+- Do not invent relationships or entities.
+- Return only the JSON array.
+"""
+
+    def parse_and_validate(response: str) -> tuple[list[dict], Counter]:
+        """Parse the LLM response and reject invalid triples."""
+
+        result = llm.parse_json(response, default=[])
+
+        counts = Counter({
+            "wrong_relation": 0,
+            "bad_evidence": 0,
+            "bad_fields": 0,
+            "parse_error": 0,
+        })
+
+        if not isinstance(result, list):
+            counts["parse_error"] += 1
+            return [], counts
+
+        valid = []
+
+        for item in result:
+            if not isinstance(item, dict):
+                counts["bad_fields"] += 1
+                continue
+
+            # Validate relation.
+            relation = item.get("relation")
+
+            if not isinstance(relation, str) or relation not in RELATIONS:
+                counts["wrong_relation"] += 1
+                continue
+
+            # Validate entity names.
+            head = item.get("head")
+            tail = item.get("tail")
+
+            if (
+                not isinstance(head, str)
+                or not head.strip()
+                or not isinstance(tail, str)
+                or not tail.strip()
+            ):
+                counts["bad_fields"] += 1
+                continue
+
+            # Validate evidence against the supplied Markdown.
+            evidence = item.get("evidence")
+
+            if (
+                not isinstance(evidence, str)
+                or not evidence_ok(evidence, markdown)
+            ):
+                counts["bad_evidence"] += 1
+                continue
+
+            # Normalize invalid entity types.
+            head_type = item.get("head_type")
+            tail_type = item.get("tail_type")
+
+            if head_type not in ENTITY_TYPES:
+                head_type = "Feature"
+
+            if tail_type not in ENTITY_TYPES:
+                tail_type = "Feature"
+
+            valid.append({
+                "head": head.strip(),
+                "head_type": head_type,
+                "relation": relation,
+                "tail": tail.strip(),
+                "tail_type": tail_type,
+                "evidence": evidence.strip(),
+                "source": slug,
+            })
+
+        return valid, counts
+
+    # First extraction attempt.
+    response = llm.chat(
+        prompt,
+        system=EXTRACT_SYSTEM,
+        tier="strong",
+        max_tokens=1500,
+    )
+
+    triples, counts = parse_and_validate(response)
+
+    # Preserve the rejection counts from the first attempt.
+    total_counts = Counter(counts)
+
+    # Retry once if no valid triples were extracted.
+    if not triples:
+        retry_prompt = prompt + """
+
+IMPORTANT:
+Your previous response did not produce any valid triples.
+
+Please carefully check:
+- Every relation must belong to the allowed relation list.
+- Head and tail must be non-empty entity names.
+- Evidence must be directly supported by the supplied Markdown.
+- Entity types must use the allowed entity types.
+
+Return a valid JSON array. If no factual relationships exist,
+return an empty JSON array.
+"""
+
+        retry_response = llm.chat(
+            retry_prompt,
+            system=EXTRACT_SYSTEM,
+            tier="strong",
+            max_tokens=1500,
+        )
+
+        retry_triples, retry_counts = parse_and_validate(retry_response)
+
+        # Accumulate rejection counts from both attempts.
+        total_counts.update(retry_counts)
+
+        triples = retry_triples
+
+    # Update module-level statistics.
+    EXTRACTION_STATS.update(total_counts)
+    EXTRACTION_STATS["accepted"] += len(triples)
+
+    # Report validation statistics for this page.
+    rejected = sum(total_counts.values())
+
+    if rejected or not triples:
+        print(
+            f" triple validation [{slug}]: "
+            f"accepted={len(triples)}, "
+            f"wrong_relation={total_counts['wrong_relation']}, "
+            f"bad_evidence={total_counts['bad_evidence']}, "
+            f"bad_fields={total_counts['bad_fields']}, "
+            f"parse_error={total_counts['parse_error']}"
+        )
+
+    return triples
 
 def llm_layer(g: nx.MultiDiGraph, pages: list[dict]) -> list[dict]:
     cached: dict[str, list] = {}
@@ -138,9 +413,110 @@ def derived_layer(g: nx.MultiDiGraph, min_shared: int = 2) -> None:
         neighbours; attribute weight = number shared.
     Use layer="derived".
     """
-    # Part 5 — TODO: MENTIONED_IN from llm edges, RELATED from shared neighbours
-    raise NotImplementedError("TODO(Part 5): MENTIONED_IN from llm edges, RELATED from shared neighbours")
+    mentioned_pairs = set()
 
+    llm_edges = [
+        (u, v, data)
+        for u, v, data in g.edges(data=True)
+        if data.get("layer") == "llm"
+    ]
+
+    for head, tail, data in llm_edges:
+        source_slug = data.get("source")
+
+        if not source_slug:
+            continue
+
+        page_id = f"page:{source_slug}"
+
+        # Do not create edges to pages that are not in the graph.
+        if page_id not in g:
+            continue
+
+        for entity in (head, tail):
+            pair = (entity, page_id)
+
+            # Add each entity-page relationship only once.
+            if pair in mentioned_pairs:
+                continue
+
+            g.add_edge(
+                entity,
+                page_id,
+                relation="MENTIONED_IN",
+                layer="derived",
+                source=source_slug,
+            )
+
+            mentioned_pairs.add(pair)
+
+    # ---------------------------------------------------------
+    # 2. Build the concept set for each page.
+    # ---------------------------------------------------------
+
+    page_concepts = {}
+
+    page_nodes = [
+        node
+        for node, data in g.nodes(data=True)
+        if data.get("type") == "Page"
+    ]
+
+    for page_id in page_nodes:
+        concepts = set()
+
+        # Concepts from deterministic MENTIONS edges:
+        # page -> symbol.
+        for _, target, data in g.out_edges(page_id, data=True):
+            if (
+                data.get("relation") == "MENTIONS"
+                and data.get("layer") == "deterministic"
+            ):
+                concepts.add(target)
+
+        # Concepts from derived MENTIONED_IN edges:
+        # entity -> page.
+        for source, _, data in g.in_edges(page_id, data=True):
+            if (
+                data.get("relation") == "MENTIONED_IN"
+                and data.get("layer") == "derived"
+            ):
+                concepts.add(source)
+
+        page_concepts[page_id] = concepts
+
+    # ---------------------------------------------------------
+    # 3. RELATED: connect pages sharing enough concepts.
+    # ---------------------------------------------------------
+
+    page_ids = sorted(page_concepts)
+
+    for i, page_a in enumerate(page_ids):
+        for page_b in page_ids[i + 1:]:
+            shared = page_concepts[page_a] & page_concepts[page_b]
+            weight = len(shared)
+
+            if weight < min_shared:
+                continue
+
+            # Add RELATED in both directions.
+            g.add_edge(
+                page_a,
+                page_b,
+                relation="RELATED",
+                layer="derived",
+                weight=weight,
+                source="derived",
+            )
+
+            g.add_edge(
+                page_b,
+                page_a,
+                relation="RELATED",
+                layer="derived",
+                weight=weight,
+                source="derived",
+            )
 
 # --------------------------------------------------------- stretch: similar layer
 def similar_layer(g: nx.MultiDiGraph, min_jaccard: float = 0.5, min_pages: int = 3) -> int:

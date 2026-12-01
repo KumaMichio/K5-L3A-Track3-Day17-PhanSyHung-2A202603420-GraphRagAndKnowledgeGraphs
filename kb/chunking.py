@@ -45,8 +45,119 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         most ~max_chars, each piece keeping the same breadcrumb.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    lines = page["markdown"].splitlines()
+    title = page["title"]
+
+    heading_stack: list[tuple[int, str]] = []
+    section_lines: list[str] = []
+    chunks: list[dict] = []
+    in_code = False
+
+    def split_into_blocks(body: str) -> list[str]:
+        """Split on blank lines, but never inside code fences."""
+        blocks = []
+        current = []
+        code = False
+
+        for line in body.splitlines():
+            if _FENCE.match(line):
+                code = not code
+
+            if not line.strip() and not code:
+                if current:
+                    blocks.append("\n".join(current))
+                    current = []
+            else:
+                current.append(line)
+
+        if current:
+            blocks.append("\n".join(current))
+
+        return blocks
+
+    def flush_section() -> None:
+        nonlocal section_lines
+
+        body = "\n".join(section_lines).strip()
+        section_lines = []
+
+        if not body:
+            return
+
+        breadcrumb = " > ".join(
+            [title] + [heading for _, heading in heading_stack]
+        )
+
+        blocks = split_into_blocks(body)
+
+        # Pack complete blocks into chunks.
+        # A code block is never split, even if it exceeds max_chars.
+        pieces = []
+        current = ""
+
+        for block in blocks:
+            candidate = f"{current}\n\n{block}" if current else block
+
+            if current and len(candidate) > max_chars:
+                pieces.append(current)
+                current = block
+            else:
+                current = candidate
+
+        if current:
+            pieces.append(current)
+
+        for piece in pieces:
+            chunk_text = f"{breadcrumb}\n\n{piece}"
+
+            chunks.append(
+                _chunk(
+                    page,
+                    len(chunks),
+                    breadcrumb,
+                    chunk_text
+                )
+            )
+
+    for line in lines:
+
+        # Track code fences.
+        if _FENCE.match(line):
+            section_lines.append(line)
+            in_code = not in_code
+            continue
+
+        # Only recognize headings outside code fences.
+        heading_match = None if in_code else _HEADING.match(line)
+
+        if heading_match:
+            level = len(heading_match.group(1))
+            heading_text = heading_match.group(2).strip()
+
+            # Finish the previous section.
+            flush_section()
+
+            if level == 1:
+                # H1 represents the page title.
+                heading_stack.clear()
+
+            else:
+                # Remove headings at the same or deeper level.
+                while (
+                    heading_stack
+                    and heading_stack[-1][0] >= level
+                ):
+                    heading_stack.pop()
+
+                heading_stack.append((level, heading_text))
+
+        else:
+            section_lines.append(line)
+
+    # Flush the final section.
+    flush_section()
+
+    return chunks
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:

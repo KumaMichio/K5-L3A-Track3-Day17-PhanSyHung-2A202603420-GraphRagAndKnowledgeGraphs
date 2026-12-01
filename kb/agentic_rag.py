@@ -84,8 +84,122 @@ def _context(evidence: dict[str, dict]) -> str:
 def judge(question: str, evidence: dict[str, dict], history: list[dict]) -> dict:
     """Ask the fast model for a sufficiency verdict + next action. Always returns a dict with
     keys sufficient (bool), missing (str), action (str), arg (str)."""
-    # Part 3 — TODO: build the prompt (question, evidence, previous actions), call llm.chat with
-    raise NotImplementedError("TODO(Part 3): build the prompt (question, evidence, previous actions), call llm.chat with")
+    slugs = sorted({item["slug"] for item in evidence.values()})
+
+    previous_actions = []
+
+    for item in history:
+        action = item.get("action", "")
+        arg = item.get("arg", "")
+
+        initial_added = item.get("initial_added", [])
+        action_added = item.get("action_added", [])
+
+        line = f'- {action}("{arg}")'
+
+        if initial_added:
+            line += f" | initial retrieval added {len(initial_added)} items"
+
+        if action_added:
+            line += f" | tool added {len(action_added)} new items"
+        elif action in {"search", "open_page", "follow_links"}:
+            line += " | tool added 0 new items"
+
+        previous_actions.append(line)
+
+    history_text = (
+        "\n".join(previous_actions)
+        if previous_actions
+        else "No previous actions. Initial retrieval has already been performed."
+    )
+
+    prompt = f"""
+Question:
+{question}
+
+Evidence collected so far:
+{_context(evidence)}
+
+Available page slugs:
+{slugs}
+
+Previous actions and their results:
+{history_text}
+
+Decide whether the evidence is sufficient to answer EVERY part
+of the question without guessing.
+
+If insufficient, choose the most useful next action:
+
+1. search:
+   Use a NEW, specific query for information that is still missing.
+   Name the relevant API symbol, feature, or concept.
+   Avoid repeating searches that produced no new evidence.
+
+2. open_page:
+   Use this when a relevant page slug is already available in the evidence,
+   but the retrieved chunk is only a short snippet or does not contain
+   enough detail. Choose a slug from the available page slugs.
+
+3. follow_links:
+   Use this when the question connects two features or concepts,
+   and the evidence covers only one of them.
+   Follow links from a page already present in the evidence to discover
+   potentially relevant pages. Choose a slug from the available page slugs.
+
+4. answer:
+   Use only when the evidence supports every part of the question.
+
+Important rules:
+- Do not repeat the same action with the same argument.
+- If an earlier action added 0 new items, choose a different approach.
+- For questions involving multiple features, check that evidence covers
+  all relevant features before answering.
+- Do not assume that two features work together unless the evidence confirms it.
+- Prefer open_page when relevant information is already on an available page.
+- Prefer follow_links when the missing information may be on a linked page.
+
+Return exactly one JSON object with these keys:
+sufficient, missing, action, arg.
+"""
+
+    text = llm.chat(
+        prompt,
+        system=JUDGE_SYSTEM,
+        tier="fast",
+        max_tokens=400
+    )
+
+    result = llm.parse_json(text, default={})
+
+    if not isinstance(result, dict):
+        result = {}
+
+    raw_sufficient = result.get("sufficient", False)
+
+    if isinstance(raw_sufficient, str):
+        sufficient = raw_sufficient.strip().lower() == "true"
+    else:
+        sufficient = raw_sufficient is True
+
+    missing = str(result.get("missing", "") or "")
+    action = str(result.get("action", "") or "")
+    arg = str(result.get("arg", "") or "")
+
+    valid_actions = {"answer", "search", "open_page", "follow_links"}
+
+    if action not in valid_actions:
+        action = "answer"
+
+    if sufficient:
+        action = "answer"
+
+    return {
+        "sufficient": sufficient,
+        "missing": missing,
+        "action": action,
+        "arg": arg
+    }
 
 
 def answer(question: str, max_steps: int = 4) -> dict:
@@ -98,9 +212,92 @@ def answer(question: str, max_steps: int = 4) -> dict:
     3. generate(question, context). Record whether the last verdict was sufficient: that is the
        signal for *selective generation* (you may abstain when it is False).
     """
-    # Part 3 — TODO: implement the loop described above
-    raise NotImplementedError("TODO(Part 3): implement the loop described above")
+    evidence = {}
 
+    # Initial retrieval.
+    initial_results = tool_search(question)
+    initial_added = []
+
+    for item in initial_results:
+        item_id = item["id"]
+
+        if item_id not in evidence:
+            evidence[item_id] = item
+            initial_added.append(item_id)
+
+    trace = []
+    executed_actions = set()
+
+    # Agentic retrieval loop.
+    for step in range(max_steps):
+        verdict = judge(question, evidence, trace)
+
+        # Record initial retrieval results in the first trace.
+        if step == 0:
+            verdict["initial_added"] = initial_added.copy()
+            verdict["added"] = initial_added.copy()
+
+        trace.append(verdict)
+
+        action = verdict["action"]
+        arg = verdict["arg"].strip()
+
+        # Stop if evidence is sufficient or argument is missing.
+        if action == "answer" or not arg:
+            break
+
+        # Detect repeated action before calling the tool.
+        action_key = (action, arg)
+
+        if action_key in executed_actions:
+            verdict["stopped_reason"] = "repeated_action"
+            break
+
+        executed_actions.add(action_key)
+
+        # Execute the selected retrieval tool.
+        new_items = TOOLS[action](arg)
+
+        added = []
+
+        for item in new_items:
+            item_id = item["id"]
+
+            if item_id not in evidence:
+                evidence[item_id] = item
+                added.append(item_id)
+
+        # Record results of this tool action separately.
+        verdict["action_added"] = added
+
+        # Keep the added field for trace inspection.
+        if step > 0:
+            verdict["added"] = added
+
+        # Stop if retrieval did not produce anything new.
+        if not added:
+            verdict["stopped_reason"] = "no_new_evidence"
+            break
+
+    # Build final context and generate the answer.
+    context = _context(evidence)
+    generated_answer = generate(question, context)
+
+    # Collect unique page slugs, preserving insertion order.
+    pages = list(dict.fromkeys(
+        item["slug"] for item in evidence.values()
+    ))
+
+    sufficient = trace[-1]["sufficient"] if trace else False
+
+    return {
+        "answer": generated_answer,
+        "pages": pages,
+        "steps": len(trace),
+        "sufficient": sufficient,
+        "trace": trace,
+        "context_tokens": llm.approx_tokens(context)
+    }
 
 if __name__ == "__main__":
     q = " ".join(sys.argv[1:]) or "Can I use the 3D view together with map mode?"

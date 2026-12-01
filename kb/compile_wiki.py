@@ -86,9 +86,139 @@ def page_notes(page: dict) -> dict:
     """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
     ['getting-started']) and facts (list of str) for one page. Use the fast tier.
     Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
-    # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+    topic_list = "\n".join(
+        f"- {topic_id}: {description}"
+        for topic_id, description in TOPICS.items()
+    )
 
+    prompt = f"""
+Analyze the following Graph Nexus documentation page.
+
+Title:
+{page.get("title", "")}
+
+Slug:
+{page.get("slug", "")}
+
+Section:
+{page.get("section", "")}
+
+Markdown:
+{page.get("markdown", "")[:6000]}
+
+Available topic IDs and descriptions:
+{topic_list}
+
+Return a JSON object with exactly these fields:
+{{
+    "summary": "One sentence summarizing the page, at most 30 words.",
+    "topics": ["one to three valid topic IDs"],
+    "facts": ["atomic, self-contained factual statements"]
+}}
+
+Rules:
+- Select only topic IDs from the available list.
+- Select at most 3 relevant topics.
+- Extract up to 10 important facts.
+- Each fact must be a self-contained sentence that names its subject.
+- Preserve exact API names, option names, defaults, version numbers,
+  limitations, and requirements.
+- Do not infer information that is not explicitly stated.
+- Keep claims faithful to the source, even if they look inconsistent.
+- Return valid JSON only.
+"""
+
+    def parse_notes(text: str) -> dict:
+        result = llm.parse_json(text, default={})
+
+        if not isinstance(result, dict):
+            return {}
+
+        raw_facts = result.get("facts", [])
+        if not isinstance(raw_facts, list):
+            raw_facts = []
+
+        facts = [
+            fact.strip()
+            for fact in raw_facts
+            if isinstance(fact, str) and fact.strip()
+        ][:10]
+
+        return {
+            "summary": result.get("summary", ""),
+            "topics": result.get("topics", []),
+            "facts": facts,
+        }
+
+    # First attempt.
+    response = llm.chat(
+        prompt,
+        system=NOTES_SYSTEM,
+        tier="fast",
+        max_tokens=1000
+    )
+
+    notes = parse_notes(response)
+
+    # Retry once if no usable facts were extracted.
+    if not notes.get("facts"):
+        retry_prompt = prompt + """
+
+IMPORTANT: Your previous reply was not valid JSON or did not contain
+any usable facts.
+
+Try again carefully.
+Return ONLY one valid JSON object.
+The "facts" field MUST contain at least one non-empty factual string
+supported by the documentation.
+Do not return an empty facts list unless the page genuinely contains
+no factual information.
+"""
+
+        retry_response = llm.chat(
+            retry_prompt,
+            system=NOTES_SYSTEM,
+            tier="fast",
+            max_tokens=1000
+        )
+
+        notes = parse_notes(retry_response)
+
+        if not notes.get("facts"):
+            print(
+                f"  WARNING: page_notes failed after retry "
+                f"for {page.get('slug', '<unknown>')}"
+            )
+
+    # Validate topics.
+    raw_topics = notes.get("topics", [])
+
+    if not isinstance(raw_topics, list):
+        raw_topics = []
+
+    topics = []
+    for topic in raw_topics:
+        if isinstance(topic, str) and topic in TOPICS and topic not in topics:
+            topics.append(topic)
+
+        if len(topics) >= 3:
+            break
+
+    if not topics:
+        if page.get("section") == "examples":
+            topics = ["examples"]
+        else:
+            topics = ["getting-started"]
+
+    # Normalize summary.
+    summary = notes.get("summary", "")
+    summary = str(summary).strip() if summary is not None else ""
+
+    return {
+        "summary": summary,
+        "topics": topics,
+        "facts": notes.get("facts", [])
+    }
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
     cached = json.loads(NOTES_FILE.read_text()) if NOTES_FILE.exists() else {}
@@ -115,9 +245,57 @@ def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str,
     (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
     to keep it fast. Never map a canonical page to something else.
     """
-    # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
+    page_shingles = {
+        page["slug"]: shingles(page.get("markdown", ""))
+        for page in pages
+    }
 
+    # Keep section information for pair filtering.
+    page_sections = {
+        page["slug"]: page.get("section", "")
+        for page in pages
+    }
+
+    # Sorting guarantees that the first slug is the canonical candidate.
+    slugs = sorted(page_shingles.keys())
+
+    duplicates = {}
+
+    for i, slug_a in enumerate(slugs):
+        # A duplicate must never become a canonical page.
+        if slug_a in duplicates:
+            continue
+
+        set_a = page_shingles[slug_a]
+
+        for slug_b in slugs[i + 1:]:
+            # Only compare pages from different sections.
+            if page_sections[slug_a] == page_sections[slug_b]:
+                continue
+
+            # Never map an existing canonical page to another page.
+            if slug_b in duplicates:
+                continue
+
+            canonical_slugs = set(duplicates.values())
+            if slug_b in canonical_slugs:
+                continue
+
+            set_b = page_shingles[slug_b]
+
+            union = set_a | set_b
+
+            # Avoid division by zero for empty shingle sets.
+            if not union:
+                continue
+
+            similarity = len(set_a & set_b) / len(union)
+
+            if similarity >= threshold:
+                # slug_a sorts before slug_b, so slug_a is canonical.
+                duplicates[slug_b] = slug_a
+
+    return duplicates
 
 # ------------------------------------------------------------------ 3. compile
 def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts: list[tuple[str, str]],
@@ -127,9 +305,90 @@ def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts
     member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
     topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
     """
-    # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
+    if topic not in TOPICS:
+        raise ValueError(f"Unknown topic: {topic}")
 
+    def format_facts(facts: list[tuple[str, str]]) -> str:
+        if not facts:
+            return "No facts available."
+
+        return "\n".join(
+            f"- [{slug}] {fact}"
+            for slug, fact in facts
+        )
+
+    member_block = format_facts(member_facts)
+    related_block = format_facts(related_facts)
+
+    duplicate_block = "No near-duplicate pages identified."
+
+    if duplicates:
+        duplicate_block = "\n".join(
+            f"- [{dup}] is a near-copy of [{canonical}]. "
+            f"Do not treat these pages as independent confirmation."
+            for dup, canonical in duplicates
+        )
+
+    prompt = f"""
+Compile a documentation wiki article for the following topic.
+
+Topic ID:
+{topic}
+
+Topic description:
+{TOPICS[topic]}
+
+Facts from pages on this topic:
+{member_block}
+
+Related facts from other pages (check them for conflicts):
+{related_block}
+
+Near-duplicate page information:
+{duplicate_block}
+
+Instructions:
+- Use ONLY the facts provided above.
+- Do not invent APIs, requirements, defaults, examples, or behavior.
+- Preserve exact technical names and details.
+- Every bullet point must end with its source slug in square brackets.
+- When multiple sources support a statement, include their source slugs.
+- Do not treat near-duplicate pages as independent confirmation.
+- Compare facts from different pages and identify genuine contradictions.
+- Do not report a conflict when the statements can reasonably both be true.
+- If sources disagree, preserve both claims in the Conflicts and caveats section.
+- Every CONFLICT line must use this format:
+  CONFLICT: <claim A> [slug-a] vs <claim B> [slug-b]
+- If there are no conflicts, write "None found."
+- Keep the article concise, structured, and useful for developers.
+
+Use this exact Markdown structure:
+
+# <Topic title>
+
+<2-3 sentence overview>
+
+## Key facts
+- ...
+
+## How to
+- <short procedural notes, if supported by the facts>
+
+## Conflicts and caveats
+- <conflicts or None found.>
+
+## Related topics
+- <related topic IDs supported by the provided facts>
+"""
+
+    text = llm.chat(
+        prompt,
+        system=COMPILE_SYSTEM,
+        tier="strong",
+        max_tokens=2000
+    )
+
+    return str(text).strip()
 
 def build(limit: int | None = None) -> dict:
     pages = load_pages()[:limit] if limit else load_pages()

@@ -355,7 +355,6 @@ Instructions:
 - When multiple sources support a statement, include their source slugs.
 - Do not treat near-duplicate pages as independent confirmation.
 - Compare facts from different pages and identify genuine contradictions.
-- Do not report a conflict when the statements can reasonably both be true.
 - If sources disagree, preserve both claims in the Conflicts and caveats section.
 - Every CONFLICT line must use this format:
   CONFLICT: <claim A> [slug-a] vs <claim B> [slug-b]

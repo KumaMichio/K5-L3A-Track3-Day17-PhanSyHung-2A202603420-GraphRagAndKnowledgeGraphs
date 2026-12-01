@@ -242,6 +242,7 @@ Rules:
             "bad_evidence": 0,
             "bad_fields": 0,
             "parse_error": 0,
+            "wrong_type": 0
         })
 
         if not isinstance(result, list):
@@ -278,22 +279,17 @@ Rules:
             # Validate evidence against the supplied Markdown.
             evidence = item.get("evidence")
 
-            if (
-                not isinstance(evidence, str)
-                or not evidence_ok(evidence, markdown)
-            ):
+            if not isinstance(evidence, str) or not evidence_ok(evidence, markdown):
                 counts["bad_evidence"] += 1
                 continue
 
-            # Normalize invalid entity types.
+            # Reject triples with invalid entity types.
             head_type = item.get("head_type")
             tail_type = item.get("tail_type")
 
-            if head_type not in ENTITY_TYPES:
-                head_type = "Feature"
-
-            if tail_type not in ENTITY_TYPES:
-                tail_type = "Feature"
+            if head_type not in ENTITY_TYPES or tail_type not in ENTITY_TYPES:
+                counts["wrong_type"] += 1
+                continue
 
             valid.append({
                 "head": head.strip(),
@@ -365,6 +361,7 @@ return an empty JSON array.
             f"wrong_relation={total_counts['wrong_relation']}, "
             f"bad_evidence={total_counts['bad_evidence']}, "
             f"bad_fields={total_counts['bad_fields']}, "
+            f"wrong_type={total_counts['wrong_type']}, "
             f"parse_error={total_counts['parse_error']}"
         )
 
@@ -453,7 +450,6 @@ def derived_layer(g: nx.MultiDiGraph, min_shared: int = 2) -> None:
     # ---------------------------------------------------------
     # 2. Build the concept set for each page.
     # ---------------------------------------------------------
-
     page_concepts = {}
 
     page_nodes = [
@@ -482,6 +478,7 @@ def derived_layer(g: nx.MultiDiGraph, min_shared: int = 2) -> None:
                 and data.get("layer") == "derived"
             ):
                 concepts.add(source)
+
 
         page_concepts[page_id] = concepts
 
@@ -605,3 +602,4 @@ if __name__ == "__main__":
     args = ap.parse_args()
     _, stats = build(use_llm=not args.no_llm, limit=args.limit, similar=args.similar)
     print(json.dumps(stats, indent=2))
+
